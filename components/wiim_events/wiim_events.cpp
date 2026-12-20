@@ -137,8 +137,9 @@ void WiimEvents::dump_config() {
   ESP_LOGCONFIG(TAG, "  Subscription: %s", sid.empty() ? "none" : sid.c_str());
   ESP_LOGCONFIG(TAG, "  Connections from WiiM: %u", (unsigned) this->connections_.load());
   ESP_LOGCONFIG(TAG, "  Events received: %u", (unsigned) events);
-  if (!error.empty())
+  if (!error.empty()) {
     ESP_LOGCONFIG(TAG, "  Last error: %s", error.c_str());
+  }
 }
 
 void WiimEvents::set_error_(const std::string &error) {
