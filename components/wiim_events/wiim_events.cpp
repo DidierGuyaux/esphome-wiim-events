@@ -77,6 +77,23 @@ void WiimEvents::setup() {
 }
 
 void WiimEvents::loop() {
+  // One status line a minute at INFO, so problems show up without DEBUG logging
+  static uint32_t last_status = 0;
+  if (millis() - last_status > 60000) {
+    last_status = millis();
+    std::string sid, error;
+    uint32_t events;
+    {
+      std::lock_guard<std::mutex> lock(this->mutex_);
+      sid = this->sid_;
+      error = this->last_error_;
+      events = this->events_received_;
+    }
+    ESP_LOGI(TAG, "Status: server %s, subscription %s, messages from WiiM %u, events %u%s%s",
+             this->server_ok_ ? "listening" : "NOT listening", sid.empty() ? "none" : "active",
+             (unsigned) this->connections_.load(), (unsigned) events, error.empty() ? "" : ", last error: ",
+             error.c_str());
+  }
   int volume = -1, mute = -1;
   {
     std::lock_guard<std::mutex> lock(this->mutex_);
