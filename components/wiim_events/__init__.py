@@ -24,10 +24,9 @@ try:
         _SOCKET_VALIDATORS = [
             _socket.consume_sockets(3, "wiim_events"),  # SUBSCRIBE client, incoming NOTIFY, margin for http_request
             _socket.consume_sockets(1, "wiim_events", _socket.SocketType.TCP_LISTEN),
-            _socket.consume_sockets(1, "wiim_events", _socket.SocketType.UDP),  # own-IP probe
         ]
     elif hasattr(_socket, "consume_sockets"):
-        _SOCKET_VALIDATORS = [_socket.consume_sockets(5, "wiim_events")]
+        _SOCKET_VALIDATORS = [_socket.consume_sockets(4, "wiim_events")]
 except ImportError:
     pass
 

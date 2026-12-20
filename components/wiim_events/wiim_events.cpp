@@ -81,16 +81,18 @@ void WiimEvents::loop() {
   static uint32_t last_status = 0;
   if (millis() - last_status > 60000) {
     last_status = millis();
-    std::string sid, error;
+    std::string sid, error, ip;
     uint32_t events;
     {
       std::lock_guard<std::mutex> lock(this->mutex_);
       sid = this->sid_;
       error = this->last_error_;
       events = this->events_received_;
+      ip = this->callback_ip_;
     }
-    ESP_LOGI(TAG, "Status: server %s, subscription %s, messages from WiiM %u, events %u%s%s",
+    ESP_LOGI(TAG, "Status: server %s, subscription %s (callback %s:%u), messages from WiiM %u, events %u%s%s",
              this->server_ok_ ? "listening" : "NOT listening", sid.empty() ? "none" : "active",
+             ip.empty() ? "?" : ip.c_str(), this->callback_port_,
              (unsigned) this->connections_.load(), (unsigned) events, error.empty() ? "" : ", last error: ",
              error.c_str());
   }
@@ -273,21 +275,20 @@ void WiimEvents::manage_subscription_() {
 }
 
 bool WiimEvents::subscribe_() {
-  std::string ip = this->local_ip_();
-  if (ip.empty()) {
-    this->set_error_("could not determine own IP address (no free socket?)");
-    return false;
-  }
+  // {IP} is replaced in request_() by our address on the connection to the WiiM.
+  // (lwIP leaves a connected UDP socket's local address at 0.0.0.0, so the TCP
+  // connection itself is the reliable way to learn which address the WiiM sees.)
   std::string req = "SUBSCRIBE " + this->path_ + " HTTP/1.1\r\n";
   req += "HOST: " + this->host_ + ":" + std::to_string((unsigned) this->port_) + "\r\n";
-  req += "CALLBACK: <http://" + ip + ":" + std::to_string((unsigned) this->callback_port_) + "/notify>\r\n";
+  req += "CALLBACK: <http://{IP}:" + std::to_string((unsigned) this->callback_port_) + "/notify>\r\n";
   req += "NT: upnp:event\r\n";
   req += "TIMEOUT: Second-" + std::to_string((unsigned) this->timeout_s_) + "\r\n";
   req += "Content-Length: 0\r\nConnection: close\r\n\r\n";
 
   int status = 0;
   std::string sid;
-  if (!this->request_(req, status, sid) || status != 200 || sid.empty()) {
+  std::string ip;
+  if (!this->request_(req, status, sid, &ip) || status != 200 || sid.empty()) {
     this->set_error_("subscription failed (HTTP " + std::to_string(status) + "), will retry");
     return false;
   }
@@ -295,6 +296,7 @@ bool WiimEvents::subscribe_() {
   std::lock_guard<std::mutex> lock(this->mutex_);
   bool first = this->sid_.empty();
   this->sid_ = sid;
+  this->callback_ip_ = ip;
   this->subscribed_at_ = millis();
   if (first) {
     ESP_LOGI(TAG, "Subscribed to WiiM events (SID %s, callback %s:%u)", sid.c_str(), ip.c_str(),
@@ -314,7 +316,8 @@ void WiimEvents::unsubscribe_(const std::string &sid) {
   this->request_(req, status, unused);  // best effort
 }
 
-bool WiimEvents::request_(const std::string &request, int &status, std::string &sid) {
+bool WiimEvents::request_(const std::string &request_template, int &status, std::string &sid,
+                          std::string *local_ip) {
   struct sockaddr_in addr {};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(this->port_);
@@ -334,6 +337,22 @@ bool WiimEvents::request_(const std::string &request, int &status, std::string &
     this->set_error_(std::string("could not connect to WiiM: ") + strerror(errno));
     close(s);
     return false;
+  }
+  std::string request = request_template;
+  size_t placeholder = request.find("{IP}");
+  if (placeholder != std::string::npos) {
+    struct sockaddr_in local {};
+    socklen_t len = sizeof(local);
+    char str[INET_ADDRSTRLEN] = {0};
+    if (getsockname(s, (struct sockaddr *) &local, &len) != 0 ||
+        inet_ntop(AF_INET, &local.sin_addr, str, sizeof(str)) == nullptr || local.sin_addr.s_addr == 0) {
+      this->set_error_("could not determine own IP address");
+      close(s);
+      return false;
+    }
+    request.replace(placeholder, 4, str);
+    if (local_ip != nullptr)
+      *local_ip = str;
   }
   size_t sent = 0;
   while (sent < request.size()) {
@@ -367,30 +386,6 @@ bool WiimEvents::request_(const std::string &request, int &status, std::string &
     sid = resp.substr(start, end == std::string::npos ? std::string::npos : end - start);
   }
   return true;
-}
-
-std::string WiimEvents::local_ip_() {
-  // The address the WiiM can reach us on: connect a UDP socket and read it back
-  struct sockaddr_in addr {};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(9);
-  if (inet_pton(AF_INET, this->host_.c_str(), &addr.sin_addr) != 1)
-    return "";
-  int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (s < 0)
-    return "";
-  std::string ip;
-  if (connect(s, (struct sockaddr *) &addr, sizeof(addr)) == 0) {
-    struct sockaddr_in local {};
-    socklen_t len = sizeof(local);
-    if (getsockname(s, (struct sockaddr *) &local, &len) == 0) {
-      char str[INET_ADDRSTRLEN];
-      if (inet_ntop(AF_INET, &local.sin_addr, str, sizeof(str)))
-        ip = str;
-    }
-  }
-  close(s);
-  return ip;
 }
 
 }  // namespace wiim_events

@@ -39,8 +39,8 @@ class WiimEvents : public Component {
   void manage_subscription_();
   bool subscribe_();
   void unsubscribe_(const std::string &sid);
-  bool request_(const std::string &request, int &status, std::string &sid);
-  std::string local_ip_();
+  bool request_(const std::string &request_template, int &status, std::string &sid,
+                std::string *local_ip = nullptr);
   void handle_body_(const std::string &body);
   void set_error_(const std::string &error);
 
@@ -55,6 +55,7 @@ class WiimEvents : public Component {
 
   std::mutex mutex_;  // guards everything below that both tasks touch
   std::string sid_;
+  std::string callback_ip_;
   std::string last_error_;
   uint32_t subscribed_at_{0};
   uint32_t events_received_{0};
