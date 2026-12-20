@@ -40,6 +40,7 @@ class WiimEvents : public Component {
   bool request_(const std::string &request, int &status, std::string &sid);
   std::string local_ip_();
   void handle_body_(const std::string &body);
+  void set_error_(const std::string &error);
 
   std::string host_;
   uint16_t port_{49152};
@@ -51,6 +52,9 @@ class WiimEvents : public Component {
 
   std::mutex mutex_;              // guards everything below that both tasks touch
   std::string sid_;
+  std::string last_error_;
+  bool server_ok_{false};
+  uint32_t events_received_{0};
   uint32_t subscribed_at_{0};
   bool has_volume_{false};
   bool has_mute_{false};

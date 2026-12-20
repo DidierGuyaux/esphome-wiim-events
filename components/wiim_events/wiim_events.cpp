@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <unistd.h>
 
 #include "esphome/components/network/util.h"
@@ -72,11 +74,14 @@ void WiimEvents::setup() {
   cfg.max_open_sockets = 2;   // only the WiiM connects; keeps the socket budget small
   cfg.lru_purge_enable = true;
   cfg.stack_size = 4096;
-  if (httpd_start(&this->server_, &cfg) != ESP_OK) {
-    ESP_LOGE(TAG, "Could not start event server on port %u", this->callback_port_);
+  esp_err_t err = httpd_start(&this->server_, &cfg);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Could not start event server on port %u: %s", this->callback_port_, esp_err_to_name(err));
+    this->set_error_(std::string("event server failed to start: ") + esp_err_to_name(err));
     this->mark_failed();
     return;
   }
+  this->server_ok_ = true;
   httpd_uri_t uri{};
   uri.uri = "/notify";
   uri.method = HTTP_NOTIFY;
@@ -113,10 +118,31 @@ void WiimEvents::loop() {
 }
 
 void WiimEvents::dump_config() {
+  std::string sid, error;
+  uint32_t events;
+  {
+    std::lock_guard<std::mutex> lock(this->mutex_);
+    sid = this->sid_;
+    error = this->last_error_;
+    events = this->events_received_;
+  }
   ESP_LOGCONFIG(TAG, "WiiM events:");
   ESP_LOGCONFIG(TAG, "  WiiM: %s:%u%s", this->host_.c_str(), this->port_, this->path_.c_str());
-  ESP_LOGCONFIG(TAG, "  Callback port: %u", this->callback_port_);
+  ESP_LOGCONFIG(TAG, "  Callback port: %u (%s)", this->callback_port_, this->server_ok_ ? "running" : "NOT running");
   ESP_LOGCONFIG(TAG, "  Subscription timeout: %us", (unsigned) this->timeout_s_);
+  ESP_LOGCONFIG(TAG, "  Subscription: %s", sid.empty() ? "none" : sid.c_str());
+  ESP_LOGCONFIG(TAG, "  Events received: %u", (unsigned) events);
+  if (!error.empty())
+    ESP_LOGCONFIG(TAG, "  Last error: %s", error.c_str());
+}
+
+void WiimEvents::set_error_(const std::string &error) {
+  std::lock_guard<std::mutex> lock(this->mutex_);
+  if (error == this->last_error_)
+    return;  // log each new problem once, not every retry
+  this->last_error_ = error;
+  if (!error.empty())
+    ESP_LOGW(TAG, "%s", error.c_str());
 }
 
 // ---------- incoming events (HTTP server task) ----------
@@ -150,6 +176,7 @@ void WiimEvents::handle_body_(const std::string &body) {
     return;
   ESP_LOGD(TAG, "Event: volume=%d mute=%d", volume, mute);
   std::lock_guard<std::mutex> lock(this->mutex_);
+  this->events_received_++;
   if (volume >= 0) {
     this->pending_volume_ = volume;
     this->has_volume_ = true;
@@ -203,8 +230,10 @@ bool WiimEvents::subscribe_(bool renew) {
     req += "SID: " + sid + "\r\n";
   } else {
     std::string ip = this->local_ip_();
-    if (ip.empty())
+    if (ip.empty()) {
+      this->set_error_("could not determine own IP address (no free socket?)");
       return false;
+    }
     req += "CALLBACK: <http://" + ip + ":" + std::to_string((unsigned) this->callback_port_) + "/notify>\r\n";
     req += "NT: upnp:event\r\n";
   }
@@ -215,15 +244,16 @@ bool WiimEvents::subscribe_(bool renew) {
   std::string new_sid;
   if (!this->request_(req, status, new_sid) || status != 200) {
     if (renew) {
-      ESP_LOGW(TAG, "Renewal failed (HTTP %d), subscribing again", status);
+      this->set_error_("renewal failed (HTTP " + std::to_string(status) + "), subscribing again");
     } else {
-      ESP_LOGW(TAG, "Subscription failed (HTTP %d), will retry", status);
+      this->set_error_("subscription failed (HTTP " + std::to_string(status) + "), will retry");
     }
     std::lock_guard<std::mutex> lock(this->mutex_);
     this->sid_.clear();
     return false;
   }
 
+  this->set_error_("");
   std::lock_guard<std::mutex> lock(this->mutex_);
   if (!renew)
     this->sid_ = new_sid;
@@ -245,12 +275,15 @@ bool WiimEvents::request_(const std::string &request, int &status, std::string &
     return false;
   }
   int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (s < 0)
+  if (s < 0) {
+    this->set_error_(std::string("no free socket for SUBSCRIBE: ") + strerror(errno));
     return false;
+  }
   struct timeval tv {3, 0};
   setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
   if (connect(s, (struct sockaddr *) &addr, sizeof(addr)) != 0) {
+    this->set_error_(std::string("could not connect to WiiM: ") + strerror(errno));
     close(s);
     return false;
   }

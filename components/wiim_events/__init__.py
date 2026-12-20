@@ -13,12 +13,30 @@ CONF_SUBSCRIPTION_TIMEOUT = "subscription_timeout"
 CONF_ON_VOLUME_CHANGE = "on_volume_change"
 CONF_ON_MUTE_CHANGE = "on_mute_change"
 
+# Tell ESPHome how many sockets this component needs, so it sizes the lwIP socket
+# pool (CONFIG_LWIP_MAX_SOCKETS) to fit. Without this the pool can run out and the
+# subscription silently fails.
+_SOCKET_VALIDATORS = []
+try:
+    from esphome.components import socket as _socket
+
+    if hasattr(_socket, "SocketType"):
+        _SOCKET_VALIDATORS = [
+            _socket.consume_sockets(3, "wiim_events"),  # SUBSCRIBE client, incoming NOTIFY, margin for http_request
+            _socket.consume_sockets(1, "wiim_events", _socket.SocketType.TCP_LISTEN),
+            _socket.consume_sockets(2, "wiim_events", _socket.SocketType.UDP),  # httpd control + IP probe
+        ]
+    elif hasattr(_socket, "consume_sockets"):
+        _SOCKET_VALIDATORS = [_socket.consume_sockets(5, "wiim_events")]
+except ImportError:
+    pass
+
 wiim_events_ns = cg.esphome_ns.namespace("wiim_events")
 WiimEvents = wiim_events_ns.class_("WiimEvents", cg.Component)
 VolumeTrigger = wiim_events_ns.class_("VolumeTrigger", automation.Trigger.template(cg.int_))
 MuteTrigger = wiim_events_ns.class_("MuteTrigger", automation.Trigger.template(cg.bool_))
 
-CONFIG_SCHEMA = cv.Schema(
+CONFIG_SCHEMA = cv.All(cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(WiimEvents),
         cv.Required(CONF_HOST): cv.string,
@@ -33,7 +51,7 @@ CONFIG_SCHEMA = cv.Schema(
             {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(MuteTrigger)}
         ),
     }
-).extend(cv.COMPONENT_SCHEMA)
+).extend(cv.COMPONENT_SCHEMA), *_SOCKET_VALIDATORS)
 
 
 async def to_code(config):
