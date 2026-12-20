@@ -197,11 +197,7 @@ void WiimEvents::serve_() {
 
     uint32_t n = ++this->connections_;
     std::string first_line = req.substr(0, req.find("\r\n"));
-    if (n == 1) {
-      ESP_LOGI(TAG, "First message from WiiM: %s", first_line.c_str());
-    } else {
-      ESP_LOGV(TAG, "Message from WiiM: %s", first_line.c_str());
-    }
+    ESP_LOGI(TAG, "Message %u from WiiM: %s (%u bytes)", (unsigned) n, first_line.c_str(), (unsigned) req.size());
     if (header_end != std::string::npos)
       this->handle_body_(req.substr(header_end + 4));
   }
@@ -214,7 +210,7 @@ void WiimEvents::handle_body_(const std::string &body) {
   int mute = find_value(xml, "Mute");
   if (volume < 0 && mute < 0)
     return;
-  ESP_LOGD(TAG, "Event: volume=%d mute=%d", volume, mute);
+  ESP_LOGI(TAG, "Event: volume=%d mute=%d", volume, mute);
   std::lock_guard<std::mutex> lock(this->mutex_);
   this->events_received_++;
   if (volume >= 0) {
