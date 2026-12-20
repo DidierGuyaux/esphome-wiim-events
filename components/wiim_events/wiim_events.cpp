@@ -90,7 +90,7 @@ void WiimEvents::loop() {
       events = this->events_received_;
       ip = this->callback_ip_;
     }
-    ESP_LOGI(TAG, "Status: server %s, subscription %s (callback %s:%u), messages from WiiM %u, events %u%s%s",
+    ESP_LOGD(TAG, "Status: server %s, subscription %s (callback %s:%u), messages from WiiM %u, events %u%s%s",
              this->server_ok_ ? "listening" : "NOT listening", sid.empty() ? "none" : "active",
              ip.empty() ? "?" : ip.c_str(), this->callback_port_,
              (unsigned) this->connections_.load(), (unsigned) events, error.empty() ? "" : ", last error: ",
@@ -216,7 +216,7 @@ void WiimEvents::serve_() {
 
     uint32_t n = ++this->connections_;
     std::string first_line = req.substr(0, req.find("\r\n"));
-    ESP_LOGI(TAG, "Message %u from WiiM: %s (%u bytes)", (unsigned) n, first_line.c_str(), (unsigned) req.size());
+    ESP_LOGD(TAG, "Message %u from WiiM: %s (%u bytes)", (unsigned) n, first_line.c_str(), (unsigned) req.size());
     if (header_end != std::string::npos)
       this->handle_body_(req.substr(header_end + 4));
   }
@@ -229,7 +229,7 @@ void WiimEvents::handle_body_(const std::string &body) {
   int mute = find_value(xml, "Mute");
   if (volume < 0 && mute < 0)
     return;
-  ESP_LOGI(TAG, "Event: volume=%d mute=%d", volume, mute);
+  ESP_LOGD(TAG, "Event: volume=%d mute=%d", volume, mute);
   std::lock_guard<std::mutex> lock(this->mutex_);
   this->events_received_++;
   if (volume >= 0) {
