@@ -24,7 +24,7 @@ try:
         _SOCKET_VALIDATORS = [
             _socket.consume_sockets(3, "wiim_events"),  # SUBSCRIBE client, incoming NOTIFY, margin for http_request
             _socket.consume_sockets(1, "wiim_events", _socket.SocketType.TCP_LISTEN),
-            _socket.consume_sockets(2, "wiim_events", _socket.SocketType.UDP),  # httpd control + IP probe
+            _socket.consume_sockets(1, "wiim_events", _socket.SocketType.UDP),  # own-IP probe
         ]
     elif hasattr(_socket, "consume_sockets"):
         _SOCKET_VALIDATORS = [_socket.consume_sockets(5, "wiim_events")]
@@ -55,14 +55,6 @@ CONFIG_SCHEMA = cv.All(cv.Schema(
 
 
 async def to_code(config):
-    # Newer ESPHome versions can leave unused ESP-IDF components out of the build
-    try:
-        from esphome.components.esp32 import include_builtin_idf_component
-
-        include_builtin_idf_component("esp_http_server")
-    except ImportError:
-        pass
-
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_host(config[CONF_HOST]))

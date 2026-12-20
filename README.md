@@ -32,4 +32,4 @@ Optional settings and their defaults:
   subscription_timeout: 300s
 ```
 
-The subscription renews itself, and starts over if a renewal fails (after the WiiM reboots, for example). ESP-IDF framework only.
+The subscription is refreshed before it expires (renewals return 412 on some WiiM firmware, so it subscribes again instead). ESP-IDF framework only.

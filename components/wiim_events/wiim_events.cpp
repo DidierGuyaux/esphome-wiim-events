@@ -37,6 +37,11 @@ static std::string unescape_once(const std::string &s) {
   return out;
 }
 
+static std::string lower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+  return s;
+}
+
 // Finds <Tag ... val="N"/> for the Master channel (or a tag without a channel).
 static int find_value(const std::string &xml, const char *tag) {
   const std::string open = std::string("<") + tag;
@@ -67,28 +72,7 @@ static int find_value(const std::string &xml, const char *tag) {
 // ---------- setup / loop ----------
 
 void WiimEvents::setup() {
-  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-  cfg.server_port = this->callback_port_;
-  cfg.ctrl_port = this->callback_port_ + 1;  // avoid clashing with another httpd instance
-  cfg.max_uri_handlers = 2;
-  cfg.max_open_sockets = 2;   // only the WiiM connects; keeps the socket budget small
-  cfg.lru_purge_enable = true;
-  cfg.stack_size = 4096;
-  esp_err_t err = httpd_start(&this->server_, &cfg);
-  if (err != ESP_OK) {
-    ESP_LOGE(TAG, "Could not start event server on port %u: %s", this->callback_port_, esp_err_to_name(err));
-    this->set_error_(std::string("event server failed to start: ") + esp_err_to_name(err));
-    this->mark_failed();
-    return;
-  }
-  this->server_ok_ = true;
-  httpd_uri_t uri{};
-  uri.uri = "/notify";
-  uri.method = HTTP_NOTIFY;
-  uri.handler = WiimEvents::notify_handler_;
-  uri.user_ctx = this;
-  httpd_register_uri_handler(this->server_, &uri);
-
+  xTaskCreate(WiimEvents::server_task_, "wiim_srv", 4096, this, 2, nullptr);
   xTaskCreate(WiimEvents::subscription_task_, "wiim_sub", 4096, this, 1, nullptr);
 }
 
@@ -128,9 +112,11 @@ void WiimEvents::dump_config() {
   }
   ESP_LOGCONFIG(TAG, "WiiM events:");
   ESP_LOGCONFIG(TAG, "  WiiM: %s:%u%s", this->host_.c_str(), this->port_, this->path_.c_str());
-  ESP_LOGCONFIG(TAG, "  Callback port: %u (%s)", this->callback_port_, this->server_ok_ ? "running" : "NOT running");
+  ESP_LOGCONFIG(TAG, "  Callback port: %u (%s)", this->callback_port_,
+                this->server_ok_ ? "listening" : "NOT listening");
   ESP_LOGCONFIG(TAG, "  Subscription timeout: %us", (unsigned) this->timeout_s_);
   ESP_LOGCONFIG(TAG, "  Subscription: %s", sid.empty() ? "none" : sid.c_str());
+  ESP_LOGCONFIG(TAG, "  Connections from WiiM: %u", (unsigned) this->connections_.load());
   ESP_LOGCONFIG(TAG, "  Events received: %u", (unsigned) events);
   if (!error.empty())
     ESP_LOGCONFIG(TAG, "  Last error: %s", error.c_str());
@@ -145,26 +131,80 @@ void WiimEvents::set_error_(const std::string &error) {
     ESP_LOGW(TAG, "%s", error.c_str());
 }
 
-// ---------- incoming events (HTTP server task) ----------
+// ---------- incoming events: tiny TCP server (own task) ----------
 
-esp_err_t WiimEvents::notify_handler_(httpd_req_t *req) {
-  auto *self = static_cast<WiimEvents *>(req->user_ctx);
-  size_t len = std::min<size_t>(req->content_len, 8192);
-  std::string body(len, '\0');
-  size_t got = 0;
-  int retries = 0;
-  while (got < len) {
-    int r = httpd_req_recv(req, &body[got], len - got);
-    if (r == HTTPD_SOCK_ERR_TIMEOUT && retries++ < 3)
-      continue;
-    if (r <= 0)
-      break;
-    got += r;
+void WiimEvents::server_task_(void *arg) {
+  static_cast<WiimEvents *>(arg)->serve_();
+  vTaskDelete(nullptr);
+}
+
+void WiimEvents::serve_() {
+  int ls = -1;
+  while (true) {
+    ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls >= 0) {
+      int yes = 1;
+      setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+      struct sockaddr_in addr {};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(this->callback_port_);
+      addr.sin_addr.s_addr = htonl(INADDR_ANY);
+      if (bind(ls, (struct sockaddr *) &addr, sizeof(addr)) == 0 && listen(ls, 2) == 0)
+        break;
+      this->set_error_(std::string("event server could not listen on port ") +
+                       std::to_string((unsigned) this->callback_port_) + ": " + strerror(errno));
+      close(ls);
+    } else {
+      this->set_error_(std::string("no free socket for the event server: ") + strerror(errno));
+    }
+    vTaskDelay(pdMS_TO_TICKS(5000));
   }
-  body.resize(got);
-  httpd_resp_send(req, nullptr, 0);  // 200 OK
-  self->handle_body_(body);
-  return ESP_OK;
+  this->server_ok_ = true;
+
+  while (true) {
+    int c = accept(ls, nullptr, nullptr);
+    if (c < 0) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    struct timeval tv {2, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    std::string req;
+    size_t header_end = std::string::npos;
+    size_t content_length = 0;
+    char buf[512];
+    while (req.size() < 16384) {
+      int r = recv(c, buf, sizeof(buf), 0);
+      if (r <= 0)
+        break;
+      req.append(buf, r);
+      if (header_end == std::string::npos) {
+        header_end = req.find("\r\n\r\n");
+        if (header_end != std::string::npos) {
+          std::string headers = lower(req.substr(0, header_end));
+          size_t p = headers.find("\r\ncontent-length:");
+          if (p != std::string::npos)
+            content_length = (size_t) atoi(headers.c_str() + p + 17);
+        }
+      }
+      if (header_end != std::string::npos && req.size() >= header_end + 4 + content_length)
+        break;
+    }
+    static const char OK[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    send(c, OK, sizeof(OK) - 1, 0);
+    close(c);
+
+    uint32_t n = ++this->connections_;
+    std::string first_line = req.substr(0, req.find("\r\n"));
+    if (n == 1) {
+      ESP_LOGI(TAG, "First message from WiiM: %s", first_line.c_str());
+    } else {
+      ESP_LOGV(TAG, "Message from WiiM: %s", first_line.c_str());
+    }
+    if (header_end != std::string::npos)
+      this->handle_body_(req.substr(header_end + 4));
+  }
 }
 
 void WiimEvents::handle_body_(const std::string &body) {
@@ -188,6 +228,9 @@ void WiimEvents::handle_body_(const std::string &body) {
 }
 
 // ---------- subscription management (own task) ----------
+// Renewals are unreliable on WiiM firmware (often HTTP 412), so instead of renewing,
+// the bridge takes out a fresh subscription before the old one expires and then
+// cancels the old one.
 
 void WiimEvents::subscription_task_(void *arg) {
   auto *self = static_cast<WiimEvents *>(arg);
@@ -198,72 +241,64 @@ void WiimEvents::subscription_task_(void *arg) {
 }
 
 void WiimEvents::manage_subscription_() {
-  if (!network::is_connected()) {
+  if (!network::is_connected() || !this->server_ok_) {
     std::lock_guard<std::mutex> lock(this->mutex_);
     this->sid_.clear();
     return;
   }
-  std::string sid;
+  std::string old_sid;
   uint32_t since;
   {
     std::lock_guard<std::mutex> lock(this->mutex_);
-    sid = this->sid_;
+    old_sid = this->sid_;
     since = millis() - this->subscribed_at_;
   }
-  // Renew at 60% of the timeout, so one failed attempt still leaves time to retry
-  if (!sid.empty() && since < this->timeout_s_ * 600UL)
-    return;
-  if (!sid.empty() && this->subscribe_(true))
-    return;
-  this->subscribe_(false);
+  if (!old_sid.empty() && since < this->timeout_s_ * 600UL)
+    return;  // still well within the subscription period
+  if (this->subscribe_() && !old_sid.empty())
+    this->unsubscribe_(old_sid);
 }
 
-bool WiimEvents::subscribe_(bool renew) {
-  std::string sid;
-  {
-    std::lock_guard<std::mutex> lock(this->mutex_);
-    sid = this->sid_;
+bool WiimEvents::subscribe_() {
+  std::string ip = this->local_ip_();
+  if (ip.empty()) {
+    this->set_error_("could not determine own IP address (no free socket?)");
+    return false;
   }
   std::string req = "SUBSCRIBE " + this->path_ + " HTTP/1.1\r\n";
   req += "HOST: " + this->host_ + ":" + std::to_string((unsigned) this->port_) + "\r\n";
-  if (renew) {
-    req += "SID: " + sid + "\r\n";
-  } else {
-    std::string ip = this->local_ip_();
-    if (ip.empty()) {
-      this->set_error_("could not determine own IP address (no free socket?)");
-      return false;
-    }
-    req += "CALLBACK: <http://" + ip + ":" + std::to_string((unsigned) this->callback_port_) + "/notify>\r\n";
-    req += "NT: upnp:event\r\n";
-  }
+  req += "CALLBACK: <http://" + ip + ":" + std::to_string((unsigned) this->callback_port_) + "/notify>\r\n";
+  req += "NT: upnp:event\r\n";
   req += "TIMEOUT: Second-" + std::to_string((unsigned) this->timeout_s_) + "\r\n";
   req += "Content-Length: 0\r\nConnection: close\r\n\r\n";
 
   int status = 0;
-  std::string new_sid;
-  if (!this->request_(req, status, new_sid) || status != 200) {
-    if (renew) {
-      this->set_error_("renewal failed (HTTP " + std::to_string(status) + "), subscribing again");
-    } else {
-      this->set_error_("subscription failed (HTTP " + std::to_string(status) + "), will retry");
-    }
-    std::lock_guard<std::mutex> lock(this->mutex_);
-    this->sid_.clear();
+  std::string sid;
+  if (!this->request_(req, status, sid) || status != 200 || sid.empty()) {
+    this->set_error_("subscription failed (HTTP " + std::to_string(status) + "), will retry");
     return false;
   }
-
   this->set_error_("");
   std::lock_guard<std::mutex> lock(this->mutex_);
-  if (!renew)
-    this->sid_ = new_sid;
+  bool first = this->sid_.empty();
+  this->sid_ = sid;
   this->subscribed_at_ = millis();
-  if (renew) {
-    ESP_LOGD(TAG, "Subscription renewed");
+  if (first) {
+    ESP_LOGI(TAG, "Subscribed to WiiM events (SID %s, callback %s:%u)", sid.c_str(), ip.c_str(),
+             this->callback_port_);
   } else {
-    ESP_LOGI(TAG, "Subscribed to WiiM events (SID %s)", new_sid.c_str());
+    ESP_LOGD(TAG, "Subscription refreshed (SID %s)", sid.c_str());
   }
   return true;
+}
+
+void WiimEvents::unsubscribe_(const std::string &sid) {
+  std::string req = "UNSUBSCRIBE " + this->path_ + " HTTP/1.1\r\n";
+  req += "HOST: " + this->host_ + ":" + std::to_string((unsigned) this->port_) + "\r\n";
+  req += "SID: " + sid + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  int status = 0;
+  std::string unused;
+  this->request_(req, status, unused);  // best effort
 }
 
 bool WiimEvents::request_(const std::string &request, int &status, std::string &sid) {
@@ -271,7 +306,7 @@ bool WiimEvents::request_(const std::string &request, int &status, std::string &
   addr.sin_family = AF_INET;
   addr.sin_port = htons(this->port_);
   if (inet_pton(AF_INET, this->host_.c_str(), &addr.sin_addr) != 1) {
-    ESP_LOGE(TAG, "host must be an IP address: %s", this->host_.c_str());
+    this->set_error_("host must be an IP address: " + this->host_);
     return false;
   }
   int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -309,9 +344,8 @@ bool WiimEvents::request_(const std::string &request, int &status, std::string &
     return false;
   status = atoi(resp.c_str() + 9);  // "HTTP/1.1 200 OK"
 
-  std::string lower = resp;
-  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
-  size_t p = lower.find("\r\nsid:");
+  std::string l = lower(resp);
+  size_t p = l.find("\r\nsid:");
   if (p != std::string::npos) {
     size_t start = p + 6;
     while (start < resp.size() && resp[start] == ' ')
